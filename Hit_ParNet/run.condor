@@ -1,0 +1,6 @@
+Universe=vanilla
+Executable=train.sh
+getEnv=True
+request_memory = 32GB
+request_gpus = 1
+Queue

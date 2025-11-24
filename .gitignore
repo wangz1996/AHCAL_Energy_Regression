@@ -1,0 +1,13 @@
+*.root
+ana/
+sample/
+weaver-test/
+.copilot/
+.ipynb_checkpoints/
+*.pth
+*.pt
+*.html
+*.png
+*.pkl
+log*
+log
