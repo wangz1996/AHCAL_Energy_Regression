@@ -775,7 +775,7 @@ def main():
     parser.add_argument('--rel_error_epsilon', type=float, default=0.001, help='相对误差损失的epsilon参数（防止除零）')
     
     # 学习率调度器超参数
-    parser.add_argument('--scheduler', type=str, default='plateau', 
+    parser.add_argument('--scheduler', type=str, default='cosine', 
                        choices=['plateau', 'cosine', 'step', 'exponential'],
                        help='学习率调度器类型: plateau(ReduceLROnPlateau), cosine(CosineAnnealingLR), step(StepLR), exponential(ExponentialLR)')
     parser.add_argument('--scheduler_factor', type=float, default=0.5, help='学习率调度器的衰减因子（plateau/step/exponential使用）')

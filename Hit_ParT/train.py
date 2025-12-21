@@ -20,6 +20,8 @@ from torch.utils.data import Dataset, DataLoader
 torch.set_warn_always(False)
 
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')  # 使用非交互式后端，直接保存图片不显示
 import matplotlib.pyplot as plt
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 import time
@@ -314,8 +316,14 @@ def create_dataloaders(pt_file, train_ratio=0.7, val_ratio=0.15, batch_size=32, 
 
 
 def train_model(train_loader, val_loader, model, device, num_epochs=100, 
-                learning_rate=1e-4, weight_decay=5e-4, epsilon=0.01, loss_type='mse'):
-    """训练模型"""
+                learning_rate=1e-4, weight_decay=5e-4, epsilon=0.01, loss_type='mse',
+                optimizer=None, scheduler=None):
+    """训练模型
+    
+    Args:
+        optimizer: 优化器，如果为None则创建默认的AdamW
+        scheduler: 学习率调度器，如果为None则使用默认的ReduceLROnPlateau
+    """
     
     output_dir = f"./output_ihep"
     os.makedirs(output_dir, exist_ok=True)
@@ -326,16 +334,23 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
     else:
         criterion = RelativeErrorLoss(epsilon=epsilon, max_loss=100.0)
     
-    # 使用更小的初始学习率
-    optimizer = optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay, betas=(0.9, 0.999))
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5, verbose=False)
+    # 如果没有提供optimizer，创建默认的AdamW
+    if optimizer is None:
+        optimizer = optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay, betas=(0.9, 0.999))
+    
+    # 如果没有提供scheduler，使用默认的ReduceLROnPlateau
+    if scheduler is None:
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5, verbose=False)
+    
+    # 检查scheduler类型，决定如何调用step()
+    scheduler_requires_metric = isinstance(scheduler, optim.lr_scheduler.ReduceLROnPlateau)
     
     train_losses = []
     val_losses = []
     
     start_time = time.time()
     best_val_loss = float('inf')
-    patience = 10
+    patience = 20
     patience_counter = 0
     min_delta = 1e-4
     
@@ -416,6 +431,7 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
         epoch_val_loss = 0.0
         val_preds = []
         val_targets = []
+        val_batch_count = 0
         
         with torch.no_grad():
             val_pbar = tqdm(val_loader, desc=f"Epoch {epoch+1}/{num_epochs} [Val]")
@@ -443,6 +459,7 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
                     continue
                 
                 epoch_val_loss += loss.item()
+                val_batch_count += 1
                 val_pbar.set_postfix({'Val Loss': f'{loss.item():.6f}'})
                 
                 # 只保存有效的预测值
@@ -457,7 +474,10 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
         else:
             avg_train_loss = 0.0
         
-        avg_val_loss = epoch_val_loss / len(val_loader) if len(val_loader) > 0 else 0.0
+        if val_batch_count > 0:
+            avg_val_loss = epoch_val_loss / val_batch_count
+        else:
+            avg_val_loss = float('inf')  # 如果所有batch都被跳过，设置为inf
         
         train_losses.append(avg_train_loss)
         val_losses.append(avg_val_loss)
@@ -502,17 +522,31 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
             val_metrics = {'mae': np.nan, 'rmse': np.nan, 'r2': np.nan}
         
         # 学习率调度
-        scheduler.step(avg_val_loss)
-        
-        # 早停检查
-        improvement = best_val_loss - avg_val_loss
-        if improvement > min_delta:
-            best_val_loss = avg_val_loss
-            patience_counter = 0
-            torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
-            print(f"✓ 保存最优模型 (Epoch {epoch+1}, Val Loss: {avg_val_loss:.6f}, 改善: {improvement:.6f})")
+        if scheduler_requires_metric:
+            # ReduceLROnPlateau需要传入指标值
+            if np.isfinite(avg_val_loss):
+                scheduler.step(avg_val_loss)
+            else:
+                # 如果验证损失是inf，跳过学习率调度
+                print(f"⚠️  警告: Epoch {epoch+1} 验证损失无效 (inf)，跳过学习率调度")
         else:
+            # 其他scheduler（CosineAnnealingLR, StepLR, ExponentialLR）不需要参数
+            scheduler.step()
+        
+        # 早停检查 - 只有当验证损失有效时才进行
+        if np.isfinite(avg_val_loss):
+            improvement = best_val_loss - avg_val_loss
+            if improvement > min_delta:
+                best_val_loss = avg_val_loss
+                patience_counter = 0
+                torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
+                print(f"✓ 保存最优模型 (Epoch {epoch+1}, Val Loss: {avg_val_loss:.6f}, 改善: {improvement:.6f})")
+            else:
+                patience_counter += 1
+        else:
+            # 如果验证损失无效，增加patience_counter但不更新best_val_loss
             patience_counter += 1
+            print(f"⚠️  警告: Epoch {epoch+1} 验证损失无效 (inf)，跳过早停检查")
         
         # 打印当前epoch的损失和指标
         current_lr = optimizer.param_groups[0]['lr']
@@ -523,8 +557,10 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
         val_rmse_str = f"{val_metrics['rmse']:.6f}" if not np.isnan(val_metrics['rmse']) else "NaN"
         val_r2_str = f"{val_metrics['r2']:.6f}" if not np.isnan(val_metrics['r2']) else "NaN"
         
-        print(f"Epoch {epoch+1}/{num_epochs} - Train Loss: {avg_train_loss:.6f} | MAE: {train_mae_str} | RMSE: {train_rmse_str} | R²: {train_r2_str}")
-        print(f"                  Val Loss: {avg_val_loss:.6f} | MAE: {val_mae_str} | RMSE: {val_rmse_str} | R²: {val_r2_str}")
+        train_loss_str = f"{avg_train_loss:.6f}" if np.isfinite(avg_train_loss) else "inf"
+        val_loss_str = f"{avg_val_loss:.6f}" if np.isfinite(avg_val_loss) else "inf"
+        print(f"Epoch {epoch+1}/{num_epochs} - Train Loss: {train_loss_str} | MAE: {train_mae_str} | RMSE: {train_rmse_str} | R²: {train_r2_str}")
+        print(f"                  Val Loss: {val_loss_str} | MAE: {val_mae_str} | RMSE: {val_rmse_str} | R²: {val_r2_str}")
         
         # 每5个epoch打印一次详细进度
         if (epoch + 1) % 5 == 0:
@@ -536,10 +572,13 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
             print(f"早停于第 {epoch+1} 轮 (patience={patience})")
             break
     
-    # 绘制loss曲线
+    # 绘制loss曲线 - 过滤inf值
     plt.figure(figsize=(10, 6))
-    plt.plot(train_losses, label='Training Loss')
-    plt.plot(val_losses, label='Validation Loss')
+    # 过滤inf值用于绘图
+    train_losses_plot = [v if np.isfinite(v) else None for v in train_losses]
+    val_losses_plot = [v if np.isfinite(v) else None for v in val_losses]
+    plt.plot(train_losses_plot, label='Training Loss', marker='o', markersize=3)
+    plt.plot(val_losses_plot, label='Validation Loss', marker='s', markersize=3)
     plt.xlabel('Epoch')
     plt.ylabel('Loss')
     plt.title('Training and Validation Loss')
@@ -549,11 +588,21 @@ def train_model(train_loader, val_loader, model, device, num_epochs=100,
     plt.savefig(os.path.join(output_dir, 'loss_curve.png'), dpi=300, bbox_inches='tight')
     plt.close()
     
-    # 打印最优损失
-    best_epoch = val_losses.index(min(val_losses)) + 1
-    print(f"最优验证损失: {min(val_losses):.6f} (Epoch {best_epoch})")
-    print(f"最终训练损失: {train_losses[-1]:.6f}")
-    print(f"最终验证损失: {val_losses[-1]:.6f}")
+    # 打印最优损失 - 过滤inf值
+    valid_val_losses = [v for v in val_losses if np.isfinite(v)]
+    if valid_val_losses:
+        best_val_loss_value = min(valid_val_losses)
+        best_epoch = val_losses.index(best_val_loss_value) + 1
+        print(f"最优验证损失: {best_val_loss_value:.6f} (Epoch {best_epoch})")
+    else:
+        print(f"⚠️  警告: 没有有效的验证损失值")
+    
+    final_train_loss = train_losses[-1] if np.isfinite(train_losses[-1]) else float('inf')
+    final_val_loss = val_losses[-1] if np.isfinite(val_losses[-1]) else float('inf')
+    train_loss_str = f"{final_train_loss:.6f}" if np.isfinite(final_train_loss) else "inf"
+    val_loss_str = f"{final_val_loss:.6f}" if np.isfinite(final_val_loss) else "inf"
+    print(f"最终训练损失: {train_loss_str}")
+    print(f"最终验证损失: {val_loss_str}")
     
     return train_losses, val_losses
 
@@ -782,18 +831,33 @@ def main():
     parser = argparse.ArgumentParser(description='量能器CaloTransformer训练脚本')
     parser.add_argument('--data_file', type=str, default='part.pt', 
                         help='粒子集合格式的PT文件路径（默认: part.pt）')
-    parser.add_argument('--batch_size', type=int, default=256, help='批大小')
+    parser.add_argument('--batch_size', type=int, default=2048, help='批大小')
     parser.add_argument('--epochs', type=int, default=100, help='训练轮数')
     parser.add_argument('--num_workers', type=int, default=4, help='数据加载器工作进程数')
     parser.add_argument('--learning_rate', type=float, default=1e-4, help='学习率（默认1e-4，降低以减少过拟合）')
     parser.add_argument('--weight_decay', type=float, default=1e-3, help='权重衰减（默认1e-3，增加以减少过拟合）')
     parser.add_argument('--dropout', type=float, default=0.2, help='Dropout率（默认0.2，增加以减少过拟合）')
-    parser.add_argument('--epsilon', type=float, default=0.01, help='相对误差损失的epsilon')
+    parser.add_argument('--epsilon', type=float, default=0.001, help='相对误差损失的epsilon')
     parser.add_argument('--loss_type', type=str, default='relative', choices=['mse', 'relative'], help='损失函数类型（默认relative）')
-    parser.add_argument('--embed_dim', type=int, default=128, help='Embedding维度')
-    parser.add_argument('--num_heads', type=int, default=8, help='注意力头数')
-    parser.add_argument('--num_layers', type=int, default=2, help='Transformer层数')
+    parser.add_argument('--embed_dim', type=int, default=32, help='Embedding维度')
+    parser.add_argument('--num_heads', type=int, default=4, help='注意力头数')
+    parser.add_argument('--num_layers', type=int, default=1, help='Transformer层数')
     parser.add_argument('--max_hits', type=int, default=128, help='最大粒子数（默认128，需与sample.py一致，会自动从数据中读取实际值）')
+    
+    # Scheduler参数
+    parser.add_argument('--scheduler_type', type=str, default='ReduceLROnPlateau', 
+                        choices=['ReduceLROnPlateau', 'CosineAnnealingLR', 'StepLR', 'ExponentialLR', 'None'],
+                        help='学习率调度器类型（默认ReduceLROnPlateau）')
+    parser.add_argument('--scheduler_factor', type=float, default=0.5, 
+                        help='ReduceLROnPlateau的factor参数（默认0.5）')
+    parser.add_argument('--scheduler_patience', type=int, default=5, 
+                        help='ReduceLROnPlateau的patience参数（默认5）')
+    parser.add_argument('--scheduler_step_size', type=int, default=10, 
+                        help='StepLR的step_size参数（默认10）')
+    parser.add_argument('--scheduler_gamma', type=float, default=0.1, 
+                        help='StepLR/ExponentialLR的gamma参数（默认0.1）')
+    parser.add_argument('--scheduler_T_max', type=int, default=50, 
+                        help='CosineAnnealingLR的T_max参数（默认50）')
     
     args = parser.parse_args()
     
@@ -838,7 +902,7 @@ def main():
         dim_feedforward=args.embed_dim * 4,  # 512
         dropout=args.dropout,  # 使用命令行参数，默认0.2以减少过拟合
         activation='gelu',
-        use_vectors=True,  # 使用vectors信息
+        use_vectors=False,  # 使用vectors信息
     )
     
     model = model.to(device)
@@ -858,6 +922,33 @@ def main():
         num_workers=args.num_workers
     )
     
+    # 创建优化器（需要在创建scheduler之前）
+    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay, betas=(0.9, 0.999))
+    
+    # 创建学习率调度器
+    scheduler = None
+    if args.scheduler_type != 'None':
+        if args.scheduler_type == 'ReduceLROnPlateau':
+            scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer, mode='min', factor=args.scheduler_factor, 
+                patience=args.scheduler_patience, verbose=False
+            )
+        elif args.scheduler_type == 'CosineAnnealingLR':
+            scheduler = optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=args.scheduler_T_max
+            )
+        elif args.scheduler_type == 'StepLR':
+            scheduler = optim.lr_scheduler.StepLR(
+                optimizer, step_size=args.scheduler_step_size, gamma=args.scheduler_gamma
+            )
+        elif args.scheduler_type == 'ExponentialLR':
+            scheduler = optim.lr_scheduler.ExponentialLR(
+                optimizer, gamma=args.scheduler_gamma
+            )
+        print(f"✅ 使用学习率调度器: {args.scheduler_type}")
+    else:
+        print("✅ 不使用学习率调度器")
+    
     # 训练模型
     train_losses, val_losses = train_model(
         train_loader, val_loader, model, device,
@@ -865,7 +956,9 @@ def main():
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
         epsilon=args.epsilon,
-        loss_type=args.loss_type
+        loss_type=args.loss_type,
+        optimizer=optimizer,
+        scheduler=scheduler
     )
     
     # 加载最佳模型并评估
